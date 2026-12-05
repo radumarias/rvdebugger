@@ -47,3 +47,19 @@ def mutex_color(lock_name):
 def default_step_color(step: StepNode):
     """Green for normal steps, orange while a lock is held."""
     return [255, 165, 0] if step.has_lock else [0, 255, 0]
+
+
+# Color of each happens-before edge kind (see VisualDebugger.add_edge).
+EDGE_COLORS = {
+    "channel": [255, 215, 0],    # gold: SEND -> RECV
+    "condvar": [186, 85, 211],   # orchid: NOTIFY -> WAKE
+    "spawn": [220, 220, 220],    # light gray: parent -> child's first step
+    "join": [140, 140, 140],     # gray: child's last step -> JOIN
+    "barrier": [64, 224, 208],   # turquoise: ARRIVE -> hub -> DEPART
+}
+_DEFAULT_EDGE_COLOR = [255, 255, 255]
+
+
+def edge_color(kind):
+    """Color of a happens-before edge of ``kind``."""
+    return EDGE_COLORS.get(kind, _DEFAULT_EDGE_COLOR)
