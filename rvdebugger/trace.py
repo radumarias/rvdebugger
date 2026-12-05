@@ -35,7 +35,8 @@ def rename_dummy_threads(raw_events):
     """
     entry = {}  # (pid, tid) -> (dur, function short name)
     for ev in raw_events:
-        if ev.get("ph") != "X" or "threading.py" in ev.get("name", ""):
+        name = ev.get("name", "")
+        if ev.get("ph") != "X" or "threading.py" in name or _is_instrument_frame(name):
             continue
         key = (ev.get("pid"), ev.get("tid"))
         if ev.get("dur", 0) > entry.get(key, (0,))[0]:
@@ -118,7 +119,8 @@ def load_chrome_trace(path):
         seen_names.add(label)
 
         # Parents sort before their children ((ts, -dur)); depth = how many
-        # enclosing events are still open when this one starts.
+        # enclosing events are still open when this one starts. Skip hidden
+        # auto-instrumentation frames so lock markers keep user-code depth.
         ends = []
         for ts, dur, name, ev_vars, counter in sorted(complete, key=lambda e: (e[0], -e[1])):
             while ends and ends[-1] <= ts:
@@ -132,7 +134,8 @@ def load_chrome_trace(path):
                 "vars": ev_vars,
                 "counter": counter,
             })
-            ends.append(ts + dur)
+            if not _is_instrument_frame(name):
+                ends.append(ts + dur)
 
     events.sort(key=lambda e: e["ts"])
     return events
@@ -150,6 +153,19 @@ def _coerce(value):
 def _short_name(name):
     """Strip viztracer-style ``func (/path/file.py:12)`` location suffixes."""
     return name.split(" (")[0]
+
+
+def _is_instrument_frame(name):
+    """Return True for profiler frames inside ``rvdebugger/instrument.py``."""
+    return "rvdebugger/instrument.py" in name or "rvdebugger\\instrument.py" in name
+
+
+def _is_instrument_wait_frame(name):
+    """Return True for blocking acquire/wait frames in ``rvdebugger/instrument.py``."""
+    if not _is_instrument_frame(name):
+        return False
+    short = _short_name(name)
+    return short.endswith((".acquire", ".wait", ".wait_for"))
 
 
 _LOCK_MARKER = re.compile(r"^(LOCK|RELEASE|BLOCKED)\s+(.+)$")
@@ -225,11 +241,15 @@ def replay_trace(debugger, events, *, min_duration=0.0, max_depth=None,
 
         marker = _LOCK_MARKER.match(ev["name"])
         if not marker:
-            # viztracer's own frames (e.g. log_instant) are profiler
-            # plumbing, not user code — they must not count as the
-            # enclosing span of a lock marker.
+            is_inst = _is_instrument_frame(ev["name"])
+            # viztracer's own frames (e.g. log_instant) and marker-emission
+            # helpers are profiler plumbing, not user code — only user spans
+            # and instrumented acquire/wait frames count as enclosing waits.
             if ev["dur"] > 0 and "viztracer" not in ev["name"]:
-                stack.append((ev["ts"], ev["ts"] + ev["dur"]))
+                if not is_inst or _is_instrument_wait_frame(ev["name"]):
+                    stack.append((ev["ts"], ev["ts"] + ev["dur"]))
+            if is_inst:
+                continue
             if ev["dur"] < min_duration:
                 continue
             if max_depth is not None and ev["depth"] > max_depth:
