@@ -8,7 +8,7 @@ from collections import defaultdict
 import rerun as rr
 
 from . import style
-from .model import StepNode
+from .model import StepNode, SyncNode
 
 
 class VisualDebugger:
@@ -23,6 +23,11 @@ class VisualDebugger:
       optional duration bar per step.
     * **Z** lifts lock pins above the execution plane.
 
+    Happens-before edges (:meth:`add_edge`) are drawn as arrows between
+    lanes, so the scene shows *why* one thread waits on another:
+    channel sends/receives, condvar notifies/wakes, spawns/joins, and
+    barrier hubs (:meth:`add_sync_node`).
+
     Every step also stamps the ``timeline`` Rerun timeline (default
     ``trace_time``) with the step's timestamp, so the viewer's time scrubber
     follows event time — wall clock for live runs, or the recorded time when
@@ -31,20 +36,23 @@ class VisualDebugger:
     The class is general-purpose; scenarios customize it without copying the
     drawing code:
 
-    * pass ``step_color_fn`` to recolor step nodes, and ``entity_prefix`` to
-      name the per-thread entity trees;
+    * pass ``step_color_fn`` to recolor step nodes, ``label_filter`` to
+      choose which steps show their label (the rest show it on hover), and
+      ``entity_prefix`` to name the per-thread entity trees;
     * override :meth:`on_lock_acquired` / :meth:`on_lock_released` to draw
-      extra geometry when a lock changes hands.
+      extra geometry when a lock changes hands, and :meth:`on_edge` to react
+      to happens-before edges.
 
     ``add_step`` is safe to call from multiple threads concurrently.
     """
 
     def __init__(self, *, entity_prefix="thread", step_color_fn=None,
-                 step_delay=0.1, thread_spacing=4.0, step_spacing=2.0,
-                 mutex_lane_x=2.0, depth_indent=0.6, duration_scale=1.0,
-                 timeline="trace_time"):
+                 label_filter=None, step_delay=0.1, thread_spacing=4.0,
+                 step_spacing=2.0, mutex_lane_x=2.0, depth_indent=0.6,
+                 duration_scale=1.0, timeline="trace_time"):
         self.entity_prefix = entity_prefix
         self.step_color_fn = step_color_fn or style.default_step_color
+        self.label_filter = label_filter  # step -> bool; None shows all
         self.step_delay = step_delay
         self.thread_spacing = thread_spacing
         self.step_spacing = step_spacing
@@ -54,6 +62,8 @@ class VisualDebugger:
         self.timeline = timeline  # Rerun timeline name; None disables it
 
         self.steps = []
+        self.edges = []                       # (src, dst, kind, label)
+        self._sync_nodes = 0                  # entity counter for sync hubs
         self.current_step = defaultdict(int)  # next step id per thread
         self._last_step = {}                  # last StepNode per thread
         self._lane = {}                       # thread id -> 0-based lane index
@@ -128,6 +138,53 @@ class VisualDebugger:
         time.sleep(self.step_delay)  # paced outside the lock so threads overlap
         return step
 
+    def add_edge(self, src, dst, kind, label=None):
+        """Draw a happens-before arrow from ``src`` to ``dst``.
+
+        Endpoints are :class:`StepNode` or :class:`SyncNode` objects
+        (anything with ``x``, ``y``, ``timestamp`` and optionally ``z``).
+        ``kind`` picks the color (``channel``, ``condvar``, ``spawn``,
+        ``join``, ``barrier``; see :data:`style.EDGE_COLORS`) and ``label``
+        is attached to the arrow (shown on hover). The arrow appears on the
+        timeline when its later endpoint happens. Edges are kept in
+        :attr:`edges` in order.
+        """
+        with self.mutex:
+            self.edges.append((src, dst, kind, label))
+            if self.timeline is not None:
+                rr.set_time(self.timeline,
+                            timestamp=max(src.timestamp, dst.timestamp))
+            self._visualize_edge(src, dst, kind, label, len(self.edges) - 1)
+            self.on_edge(src, dst, kind, label)
+
+    def add_sync_node(self, name, kind, members, *, z=1.2):
+        """Draw a hub for a synchronization point shared by ``members``.
+
+        ``members`` are the steps meeting there (e.g. every thread's barrier
+        arrival); the hub sits above their mean position, at the latest
+        member's time. Link steps to it with :meth:`add_edge`. Returns the
+        :class:`SyncNode`.
+        """
+        with self.mutex:
+            node = SyncNode(
+                name=name, kind=kind,
+                x=sum(m.x for m in members) / len(members),
+                y=sum(m.y for m in members) / len(members),
+                timestamp=max(m.timestamp for m in members), z=z,
+            )
+            if self.timeline is not None:
+                rr.set_time(self.timeline, timestamp=node.timestamp)
+            tag = re.sub(r"[^\w-]", "_", name)
+            self._sync_nodes += 1
+            rr.log(
+                f"sync/{kind}_{tag}_{self._sync_nodes}",
+                rr.Boxes3D(centers=[[node.x, node.y, node.z]],
+                           sizes=[[0.5, 0.5, 0.5]],
+                           colors=[style.edge_color(kind)],
+                           labels=[f"{kind.upper()} {name}"]),
+            )
+        return node
+
     # -- override hooks ---------------------------------------------------
 
     def on_lock_acquired(self, step):
@@ -135,6 +192,19 @@ class VisualDebugger:
 
     def on_lock_released(self, step):
         """Called after a release step is drawn. Override to add geometry."""
+
+    def on_edge(self, src, dst, kind, label):
+        """Called after a happens-before edge is drawn. Override to extend.
+
+        Runs while the debugger's (non-reentrant) mutex is held, like the
+        lock hooks: log geometry with ``rr.log`` directly, do not call
+        :meth:`add_step` / :meth:`add_edge` from here.
+        """
+
+    def watch_paths(self):
+        """Entity path of each thread's watch panel (threads that logged ``state=``)."""
+        with self.mutex:
+            return {tid: f"{self._thread_path(tid)}/vars" for tid in self._watch}
 
     # -- drawing ----------------------------------------------------------
 
@@ -189,6 +259,8 @@ class VisualDebugger:
                 radii=[0.3],
                 colors=[self.step_color_fn(step)],
                 labels=[self._step_label(step)],
+                show_labels=(self.label_filter(step)
+                             if self.label_filter else None),
             ),
         )
         if step.state:
@@ -215,6 +287,35 @@ class VisualDebugger:
                 colors=[[100, 149, 237]],  # cornflower blue
                 radii=[0.02],
             ),
+        )
+
+    # Happens-before arrows float just above the execution plane (toward a
+    # front camera), so they cross duration bars and other lanes in front of
+    # them instead of through them; widths are in screen points so they stay
+    # readable at any zoom.
+    EDGE_LIFT = 0.45   # world units above the plane (clears step spheres)
+    EDGE_WIDTH = 3.5   # arrow radius, UI points
+
+    def _visualize_edge(self, src, dst, kind, label, index):
+        """Draw a happens-before arrow, stopping clear of both endpoints."""
+        start = [src.x, src.y, max(getattr(src, "z", 0.0), self.EDGE_LIFT)]
+        end = [dst.x, dst.y, max(getattr(dst, "z", 0.0), self.EDGE_LIFT)]
+        vector = [e - s for s, e in zip(start, end)]
+        length = sum(c * c for c in vector) ** 0.5
+        head, tail = _clearance(src), _clearance(dst)
+        if length <= head + tail:
+            return
+        unit = [c / length for c in vector]
+        origin = [s + u * head for s, u in zip(start, unit)]
+        rr.log(
+            f"edges/{kind}/{index}",
+            rr.Arrows3D(origins=[origin],
+                        vectors=[[u * (length - head - tail) for u in unit]],
+                        radii=rr.components.Radius.ui_points([self.EDGE_WIDTH]),
+                        colors=[style.edge_color(kind)],
+                        # the steps at both ends already name the operation;
+                        # the arrow's own label shows on hover
+                        labels=[label] if label else None, show_labels=False),
         )
 
     def _visualize_lock_pin(self, step, *, is_acquire):
@@ -300,3 +401,10 @@ class VisualDebugger:
             ),
         )
         del self.pending_locks[key]
+
+
+# -- edge geometry helpers ----------------------------------------------------
+
+def _clearance(node):
+    """How far an arrow stops short of ``node``, so its head stays visible."""
+    return 0.45 if isinstance(node, SyncNode) else 0.35  # hub box / sphere

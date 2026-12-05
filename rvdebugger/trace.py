@@ -12,16 +12,32 @@ module uses a marker convention — events named ``LOCK <mutex>``,
 viztracer's ``log_instant``) are replayed as lock operations, driving the
 debugger's lock pins, spans, and mutex boxes. See
 ``examples/make_lock_trace.py`` for a workload instrumented this way.
+
+Happens-before edges: a second marker family draws causal arrows between
+thread lanes — ``SEND <ch>`` → ``RECV <ch>`` (channels/queues, matched
+FIFO, or exactly via a ``<ch>#<msg id>`` suffix), ``NOTIFY <cv>`` →
+``WAKE <cv>`` (condition variables), ``SPAWN <thread>`` /
+``JOIN <thread>`` (thread lifecycle; ``<thread>`` is a lane name or a
+numeric tid), and ``ARRIVE <b>`` / ``DEPART <b>`` (barriers, drawn
+through a shared hub per round). :mod:`rvdebugger.instrument` emits all of
+them automatically; see ``examples/make_sync_trace.py``.
 """
 
 import json
 import re
 import ast
-from collections import defaultdict
+from collections import defaultdict, deque
 
 import rerun as rr
 
 _DUMMY_NAME = re.compile(r"^Dummy-\d+$")
+# Frames of rvdebugger.instrument: plumbing, not user code.
+_INSTRUMENT_FRAME = re.compile(r"rvdebugger[/\\]instrument\.py")
+# A WAKE may be logged this long (seconds) before the NOTIFY that caused it
+# (hand-written markers logged after the call); an older pending WAKE has no
+# recorded cause and is left unlinked rather than tied to a later NOTIFY.
+_WAKE_SKEW = 0.01
+_THREAD_REF = re.compile(r"^(SPAWN|JOIN)\s+(.+)$")
 
 
 def rename_dummy_threads(raw_events):
@@ -58,10 +74,11 @@ def load_chrome_trace(path):
     """Parse the trace at ``path`` into replayable events, sorted by start time.
 
     Returns a list of dicts with keys ``thread`` (thread name, or ``tid-N``
-    when unnamed), ``name``, ``ts`` (start, seconds), ``dur`` (seconds),
-    ``depth`` (0-based call-stack depth, recovered from event nesting),
-    ``vars`` (dict or None), and ``counter`` (True for standalone variable
-    updates). ``ts``/``dur`` are converted from the format's microseconds.
+    when unnamed), ``tid`` (the recorded thread id), ``name``, ``ts``
+    (start, seconds), ``dur`` (seconds), ``depth`` (0-based call-stack
+    depth, recovered from event nesting), ``vars`` (dict or None),
+    ``counter`` (True for standalone variable updates), and ``ref_tid``
+    (see below). ``ts``/``dur`` are converted from the format's microseconds.
     ``Dummy-N`` thread names are repaired via :func:`rename_dummy_threads`.
 
     Variables: function arguments recorded in ``args.func_args`` (viztracer's
@@ -69,6 +86,15 @@ def load_chrome_trace(path):
     counter events (``ph: "C"``, viztracer ``log_var`` with numbers) and
     ``log_var`` instants carrying ``args.object`` — become ``counter``
     events whose ``vars`` hold the sampled values.
+
+    Thread references: a ``SPAWN``/``JOIN`` instant whose ``args`` carry the
+    child's ``tid`` (as :mod:`rvdebugger.instrument` emits) gets it as
+    ``ref_tid``, and a ``SPAWN`` names that thread's lane — overriding
+    ``thread_name`` metadata, which viztracer records as ``Dummy-N`` on
+    Python 3.12+. :mod:`rvdebugger.instrument`'s own frames are dropped
+    with everything they call — except its call wrappers, whose child is
+    the program's real call (``Queue.get``, ...) — while marker instants
+    inside them are kept.
     """
     with open(path) as f:
         data = json.load(f)
@@ -76,7 +102,9 @@ def load_chrome_trace(path):
     rename_dummy_threads(raw)
 
     thread_names = {}
-    per_thread = defaultdict(list)  # (pid, tid) -> [(ts_us, dur_us, name, vars, counter)]
+    spawn_names = {}  # (pid, tid) -> name given by a SPAWN marker's args
+    # (pid, tid) -> [(ts_us, dur_us, name, vars, counter, ref_tid)]
+    per_thread = defaultdict(list)
     open_stacks = defaultdict(list)  # (pid, tid) -> [(name, ts_us)] for B/E
 
     for ev in sorted(raw, key=lambda e: e.get("ts", 0)):
@@ -88,31 +116,35 @@ def load_chrome_trace(path):
             func_args = {k: _coerce(v) for k, v in func_args.items()}
         if ph == "X":
             per_thread[key].append((ev["ts"], ev.get("dur", 0),
-                                    ev.get("name", "?"), func_args, False))
+                                    ev.get("name", "?"), func_args, False, None))
         elif ph == "i":
             name = ev.get("name", "?")
             if isinstance(args, dict) and set(args) == {"object"}:
                 # viztracer log_var with a non-numeric value
                 per_thread[key].append((ev["ts"], 0, name,
-                                        {name: _coerce(args["object"])}, True))
-            else:
-                per_thread[key].append((ev["ts"], 0, name, func_args, False))
+                                        {name: _coerce(args["object"])}, True, None))
+                continue
+            ref = _THREAD_REF.match(name)
+            ref_tid = args.get("tid") if ref and isinstance(args, dict) else None
+            if ref_tid is not None and ref.group(1) == "SPAWN":
+                spawn_names[(key[0], ref_tid)] = ref.group(2).strip()
+            per_thread[key].append((ev["ts"], 0, name, func_args, False, ref_tid))
         elif ph == "C" and isinstance(args, dict):
             name = ev.get("name", "?")
             values = args if len(args) > 1 else {name: next(iter(args.values()))}
-            per_thread[key].append((ev["ts"], 0, name, values, True))
+            per_thread[key].append((ev["ts"], 0, name, values, True, None))
         elif ph == "B":
             open_stacks[key].append((ev.get("name", "?"), ev["ts"]))
         elif ph == "E" and open_stacks[key]:
             name, start = open_stacks[key].pop()
-            per_thread[key].append((start, ev["ts"] - start, name, None, False))
+            per_thread[key].append((start, ev["ts"] - start, name, None, False, None))
         elif ph == "M" and ev.get("name") == "thread_name":
             thread_names[key] = ev.get("args", {}).get("name", "")
 
     events = []
     seen_names = set()
     for key, complete in per_thread.items():
-        label = thread_names.get(key) or f"tid-{key[1]}"
+        label = spawn_names.get(key) or thread_names.get(key) or f"tid-{key[1]}"
         if label in seen_names:  # disambiguate duplicate thread names
             label = f"{label}-{key[1]}"
         seen_names.add(label)
@@ -120,17 +152,29 @@ def load_chrome_trace(path):
         # Parents sort before their children ((ts, -dur)); depth = how many
         # enclosing events are still open when this one starts.
         ends = []
-        for ts, dur, name, ev_vars, counter in sorted(complete, key=lambda e: (e[0], -e[1])):
+        drop_until = None  # end of an instrumentation helper's subtree
+        for ts, dur, name, ev_vars, counter, ref_tid in sorted(
+                complete, key=lambda e: (e[0], -e[1])):
+            if drop_until is not None and ts >= drop_until:
+                drop_until = None
+            if _INSTRUMENT_FRAME.search(name):
+                if not _short_name(name).endswith("wrapper"):
+                    drop_until = max(drop_until or 0, ts + dur)
+                continue
+            if drop_until is not None and dur > 0:
+                continue  # called by an instrumentation helper; instants stay
             while ends and ends[-1] <= ts:
                 ends.pop()
             events.append({
                 "thread": label,
+                "tid": key[1],
                 "name": name,
                 "ts": ts / 1e6,
                 "dur": dur / 1e6,
                 "depth": len(ends),
                 "vars": ev_vars,
                 "counter": counter,
+                "ref_tid": ref_tid,
             })
             ends.append(ts + dur)
 
@@ -188,6 +232,122 @@ def _draw_deadlock(step_a, step_b):
     )
 
 
+_SYNC_MARKER = re.compile(r"^(SEND|RECV|NOTIFY|WAKE|SPAWN|JOIN|ARRIVE|DEPART)\s+(.+)$")
+
+
+class _HappensBefore:
+    """Match happens-before marker pairs during a replay and draw the edges.
+
+    Each method takes the marker's freshly drawn step. Matching rules:
+
+    * ``SEND``/``RECV`` pair up FIFO per channel; a ``RECV`` recorded before
+      its ``SEND`` (instants logged after the queue operation can race)
+      waits for the next ``SEND``. A ``#<id>`` suffix (``SEND jobs#7``)
+      pairs a receive with exactly the send carrying the same id; the
+      arrow is labeled with the bare channel name.
+    * ``WAKE`` links from the latest ``NOTIFY`` on the same condvar
+      (``notify_all`` wakes many); a ``WAKE`` with no ``NOTIFY`` yet links
+      to the next one only if it comes within ``_WAKE_SKEW`` seconds.
+    * ``SPAWN t`` links to thread ``t``'s first drawn step (now, or when it
+      appears); ``JOIN t`` links from ``t``'s last drawn step.
+    * Barrier ``ARRIVE``s collect per round; the round's first ``DEPART``
+      draws the hub (arrivals → hub) and every ``DEPART`` links hub → step.
+      Rounds come from a ``<b>#<round>`` suffix (as instrumentation emits);
+      without one, a thread is in round n+1 after its n-th ``DEPART`` (an
+      arrival that never departed — a broken wait — is replaced by the
+      thread's next one), which holds when every thread takes part in every
+      round.
+    """
+
+    def __init__(self, debugger, events):
+        self.debugger = debugger
+        self.threads = {ev["thread"] for ev in events}
+        self.tid_label = {str(ev["tid"]): ev["thread"]
+                          for ev in events if "tid" in ev}
+        self.first = {}                   # thread -> first drawn step
+        self.last = {}                    # thread -> last drawn step
+        self.sends = defaultdict(deque)   # channel -> unmatched SEND steps
+        self.recvs = defaultdict(deque)   # channel -> RECVs awaiting a SEND
+        self.notify = {}                  # condvar -> latest NOTIFY step
+        self.wakes = defaultdict(list)    # condvar -> WAKEs awaiting a NOTIFY
+        self.spawns = defaultdict(list)   # child thread -> SPAWN steps
+        self.arrivals = defaultdict(list)  # barrier round -> ARRIVE steps
+        self.hub = {}                     # barrier round -> its hub
+        self.departed = defaultdict(int)  # (barrier, thread) -> DEPARTs
+
+    def resolve(self, name):
+        """Lane label for a ``SPAWN``/``JOIN`` target (label or tid)."""
+        if name in self.threads:
+            return name
+        return self.tid_label.get(name.removeprefix("tid-"), name)
+
+    def drawn(self, step):
+        """Record a drawn step; resolves spawns waiting on its thread."""
+        thread = step.thread_id
+        self.last[thread] = step
+        if thread not in self.first:
+            self.first[thread] = step
+            for spawn in self.spawns.pop(thread, []):
+                self.debugger.add_edge(spawn, step, "spawn", "spawn")
+
+    def handle(self, verb, name, step):
+        edge = self.debugger.add_edge
+        channel = name.partition("#")[0]  # "jobs#7" -> arrow label "jobs"
+        if verb == "SEND":
+            if self.recvs[name]:
+                edge(step, self.recvs[name].popleft(), "channel", channel)
+            else:
+                self.sends[name].append(step)
+        elif verb == "RECV":
+            if self.sends[name]:
+                edge(self.sends[name].popleft(), step, "channel", channel)
+            else:
+                self.recvs[name].append(step)
+        elif verb == "NOTIFY":
+            self.notify[name] = step
+            for wake in self.wakes.pop(name, []):
+                if step.timestamp - wake.timestamp <= _WAKE_SKEW:
+                    edge(step, wake, "condvar", name)
+        elif verb == "WAKE":
+            if name in self.notify:
+                edge(self.notify[name], step, "condvar", name)
+            else:
+                self.wakes[name].append(step)
+        elif verb == "SPAWN":
+            child = self.resolve(name)
+            if child in self.first:
+                edge(step, self.first[child], "spawn", "spawn")
+            else:
+                self.spawns[child].append(step)
+        elif verb == "JOIN":
+            child = self.resolve(name)
+            if child in self.last:
+                edge(self.last[child], step, "join", "join")
+        elif verb in ("ARRIVE", "DEPART"):
+            barrier = channel  # "gate#3" -> hub label "gate"
+            key = name
+            if "#" not in name:  # untagged: round = this thread's departures + 1
+                visit = (name, step.thread_id)
+                key = f"{name}#{self.departed[visit] + 1}"
+                if verb == "DEPART":
+                    self.departed[visit] += 1
+            if verb == "ARRIVE":
+                arrivals = self.arrivals[key]
+                # a thread arriving again in the same round: its earlier
+                # arrival broke or timed out and never departed
+                arrivals[:] = [a for a in arrivals if a.thread_id != step.thread_id]
+                arrivals.append(step)
+                return
+            if key not in self.hub:
+                arrivals = self.arrivals.pop(key, None) or [step]
+                hub = self.debugger.add_sync_node(barrier, "barrier", arrivals)
+                for arrival in arrivals:
+                    if arrival is not step:
+                        edge(arrival, hub, "barrier", None)
+                self.hub[key] = hub
+            edge(self.hub[key], step, "barrier", None)
+
+
 def replay_trace(debugger, events, *, min_duration=0.0, max_depth=None,
                  label_fn=_short_name):
     """Feed ``events`` (from :func:`load_chrome_trace`) to ``debugger``.
@@ -202,6 +362,11 @@ def replay_trace(debugger, events, *, min_duration=0.0, max_depth=None,
     waits overlap while each held the lock the other wanted, a red
     ``DEADLOCK DETECTED`` node is drawn linking the two blocked steps.
 
+    Happens-before markers (``SEND``/``RECV``, ``NOTIFY``/``WAKE``,
+    ``SPAWN``/``JOIN``, ``ARRIVE``/``DEPART``; see the module docstring)
+    also always replay, as steps linked across lanes by
+    :meth:`VisualDebugger.add_edge` arrows.
+
     Variables: an event's ``vars`` (function arguments) become the step's
     ``state``, feeding the labels and the per-thread watch panel. ``counter``
     events draw no step; their values ride along on the thread's next drawn
@@ -212,6 +377,7 @@ def replay_trace(debugger, events, *, min_duration=0.0, max_depth=None,
     spans = defaultdict(list)    # thread -> open (start, end) enclosing spans
     holds = defaultdict(list)    # lock -> [thread, acquired_ts, released_ts|None]
     waits = []                   # (thread, lock, start, end, blocked step)
+    hb = _HappensBefore(debugger, events)
     count = 0
     for ev in events:
         thread = ev["thread"]
@@ -224,7 +390,8 @@ def replay_trace(debugger, events, *, min_duration=0.0, max_depth=None,
             stack.pop()
 
         marker = _LOCK_MARKER.match(ev["name"])
-        if not marker:
+        sync = _SYNC_MARKER.match(ev["name"])
+        if not marker and not sync:
             # viztracer's own frames (e.g. log_instant) are profiler
             # plumbing, not user code — they must not count as the
             # enclosing span of a lock marker.
@@ -264,10 +431,24 @@ def replay_trace(debugger, events, *, min_duration=0.0, max_depth=None,
                             and _holder_during(holds[o_lock], *overlap) == thread):
                         _draw_deadlock(step, o_step)
                 waits.append((thread, lock_name, wait_start, ev["ts"], step))
+            hb.drawn(step)
+        elif sync:
+            verb, name = sync.groups()
+            name = name.strip()
+            if ev.get("ref_tid") is not None:  # exact thread, even if names repeat
+                name = hb.tid_label.get(str(ev["ref_tid"]), name)
+            label = verb.lower() + " " + (hb.resolve(name)
+                                          if verb in ("SPAWN", "JOIN") else name)
+            step = debugger.add_step(thread, label, timestamp=ev["ts"],
+                                     depth=ev["depth"],
+                                     has_lock=bool(held[thread]), state=state)
+            hb.drawn(step)
+            hb.handle(verb, name, step)
         else:
-            debugger.add_step(thread, label_fn(ev["name"]),
-                              timestamp=ev["ts"], depth=ev["depth"],
-                              duration=ev["dur"], has_lock=bool(held[thread]),
-                              state=state)
+            step = debugger.add_step(thread, label_fn(ev["name"]),
+                                     timestamp=ev["ts"], depth=ev["depth"],
+                                     duration=ev["dur"],
+                                     has_lock=bool(held[thread]), state=state)
+            hb.drawn(step)
         count += 1
     return count

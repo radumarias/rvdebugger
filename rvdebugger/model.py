@@ -32,3 +32,21 @@ class StepNode:
     depth: int = 0
     duration: float | None = None
     state: dict | None = None
+
+
+@dataclass
+class SyncNode:
+    """A shared synchronization point (e.g. one barrier generation).
+
+    Drawn as a hub between thread lanes: arrivals point into it and
+    departures point out of it, so N threads need 2N arrows instead of N².
+    Anything with ``x``/``y``/``timestamp`` can be an edge endpoint;
+    ``z`` lifts the hub above the execution plane.
+    """
+
+    name: str
+    kind: str
+    x: float
+    y: float
+    timestamp: float
+    z: float = 1.2
